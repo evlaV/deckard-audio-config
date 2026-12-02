@@ -66,17 +66,170 @@ local function saveEnabledMicFilters (mic_name, value)
   state:save_after_timeout (state_table)
 end
 
--- AEC on a BT sink needs its loopback to keep the filter hidden
-local function isBluetoothSinkWithoutLoopback (node_om, spk_name)
-  if not string.match (spk_name, "^bluez_output") then
-    return false
+-- the PipeWire configuration selects what is done in the device nodes, e.g.
+-- nothing when the DSP does it
+local core_props = Core.get_info ().properties
+local mic_eq_enabled = core_props:get_boolean ("steamos.filters.mic-eq")
+local aec_enabled = core_props:get_boolean ("steamos.filters.echo-cancellation")
+
+local function getAecArgs (key)
+  local str = core_props ["steamos.filters.echo-cancellation." .. key]
+  return str and Json.Raw (str):parse () or {}
+end
+
+local config = {
+  ["aec.builtin.args"] = getAecArgs ("builtin-args"),
+  ["aec.fallback.args"] = getAecArgs ("fallback-args"),
+}
+
+local AEC_MEM_KEY = "aec_mem_key"
+
+-- leave the lower indices to node.filter-graph.rules
+local FILTER_GRAPH_KEY = "audioconvert.filter-graph.7"
+
+-- the filter graphs currently set on the device nodes, by object serial
+local applied_graphs = {}
+
+local function getSinkGraph ()
+  return Json.Object {
+    nodes = Json.Array {
+      Json.Object {
+        type = "aec", name = "aec_play", label = "aec_play",
+        config = Json.Object { ["aec.play.mem.key"] = AEC_MEM_KEY }
+      }
+    }
+  }:get_data ()
+end
+
+-- returns the graph with the mic EQ and/or the echo canceller. The order is
+-- important, the echo canceller is tuned for the mono output of the mic EQ.
+local function getSourceGraph (eq, aec_args)
+  local nodes = Json.Array {}
+
+  if aec_args then
+    nodes = nodes:merge (Json.Array {
+      Json.Object {
+        type = "aec", name = "aec_rec", label = "aec_rec",
+        config = Json.Object {
+          ["aec.play.mem.key"] = AEC_MEM_KEY,
+          args = Json.Object (aec_args)
+        }
+      }
+    })
   end
 
-  local spk = node_om:lookup { Constraint { "node.name", "=", spk_name } }
-  return spk == nil or spk.properties["bluez5.loopback"] ~= "true"
+  if not eq then
+    return Json.Object { nodes = nodes }:get_data ()
+  end
+
+  local links = Json.Array {
+    Json.Object { output = "eq:out0", input = "mono_mixer:In 1" },
+    Json.Object { output = "eq:out1", input = "mono_mixer:In 2" }
+  }
+  local output = "mono_mixer:Out"
+
+  nodes = nodes:merge (Json.Array {
+    Json.Object {
+      type = "lv2", name = "eq", label = "valve_deckard_mic",
+      plugin = "https://faustlv2.bitbucket.io/valve_deckard_mic"
+    },
+    Json.Object { type = "builtin", name = "mono_mixer", label = "mixer" },
+    Json.Object { type = "builtin", name = "stereoL", label = "copy" },
+    Json.Object { type = "builtin", name = "stereoR", label = "copy" }
+  })
+
+  if aec_args then
+    links = links:merge (Json.Array {
+      Json.Object { output = output, input = "aec_rec:In" }
+    })
+    output = "aec_rec:Out"
+  end
+
+  -- back to the number of channels of the device
+  links = links:merge (Json.Array {
+    Json.Object { output = output, input = "stereoL:In" },
+    Json.Object { output = output, input = "stereoR:In" }
+  })
+
+  return Json.Object {
+    nodes = nodes,
+    links = links,
+    inputs = Json.Array { "eq:in0", "eq:in1" },
+    outputs = Json.Array { "stereoL:Out", "stereoR:Out" }
+  }:get_data ()
+end
+
+local function setNodeGraph (node, graph)
+  log:info (node, "filter graph on " .. node.properties ["node.name"] .. ": " ..
+      (graph or "none"))
+  node:set_params ("Props", Pod.Object {
+    "Spa:Pod:Object:Param:Props", "Props",
+    params = Pod.Struct { FILTER_GRAPH_KEY, graph or Pod.None () }
+  })
+end
+
+-- sets the mic EQ and AEC filter graphs on the device nodes behind the default
+-- source and sink, and clears them from all the other device nodes
+function updateDeviceGraphs (event)
+  local node_om = event:get_source ():call ("get-object-manager", "node")
+  local mic_name = mic_tracker_state.default_source_name
+  local spk_name = mic_tracker_state.default_sink_name
+  local is_mic_builtin = mic_name == BUILTIN_SOURCE_LOOPACK_NAME
+  local is_spk_builtin = spk_name == BUILTIN_SINK_LOOPACK_NAME
+  local mic, spk = nil, nil
+  local graphs = {}
+
+  if mic_tracker_state.stream_count > 0 and mic_name ~= "" then
+    -- only devices with access to the shared memory can be used
+    mic = node_om:lookup {
+      Constraint { "node.name", "=", getLoopbackTargetNameForSource (node_om, mic_name) },
+      Constraint { "media.class", "#", "Audio/Source*" },
+      Constraint { "shmem.require", "+", type = "pw" },
+    }
+    spk = node_om:lookup {
+      Constraint { "node.name", "=", getLoopbackTargetNameForSink (node_om, spk_name) },
+      Constraint { "media.class", "#", "Audio/Sink*" },
+      Constraint { "shmem.require", "+", type = "pw" },
+    }
+  end
+
+  if mic then
+    local eq = is_mic_builtin and mic_eq_enabled
+    local aec_args = nil
+
+    if spk and aec_enabled and getEnabledMicFilters (mic_name).aec then
+      aec_args = is_mic_builtin and is_spk_builtin and
+          config ["aec.builtin.args"] or config ["aec.fallback.args"]
+      graphs [spk.properties ["object.serial"]] = getSinkGraph ()
+    end
+
+    if eq or aec_args then
+      graphs [mic.properties ["object.serial"]] = getSourceGraph (eq, aec_args)
+    end
+  end
+
+  -- clear first, a sink must stop using the shared memory before another starts
+  local pending = {}
+  for node in node_om:iterate { Constraint { "shmem.require", "+", type = "pw" } } do
+    local serial = node.properties ["object.serial"]
+    if applied_graphs [serial] ~= graphs [serial] then
+      if graphs [serial] then
+        table.insert (pending, node)
+      else
+        setNodeGraph (node, nil)
+      end
+    end
+  end
+  for _, node in ipairs (pending) do
+    setNodeGraph (node, graphs [node.properties ["object.serial"]])
+  end
+
+  applied_graphs = graphs
 end
 
 function updateMicSmartFilters(event)
+  updateDeviceGraphs (event)
+
   local is_any_stream_active = false
   if mic_tracker_state.stream_count > 0 then
     is_any_stream_active = true
@@ -94,21 +247,7 @@ function updateMicSmartFilters(event)
   for node in node_om:iterate() do
     if node.properties["steamos.mic_filter"] == "true" then
       local should_enable = false
-      if node.properties["node.name"] == "eq_source" then
-        if mic_name == BUILTIN_SOURCE_LOOPACK_NAME then
-          should_enable = true
-        end
-      elseif node.properties["node.name"] == "echo_cancel_source" or node.properties["node.name"] == "echo_cancel_sink" then
-        if mic_name == BUILTIN_SOURCE_LOOPACK_NAME and spk_name == BUILTIN_SINK_LOOPACK_NAME then
-          should_enable = enabled_filters.aec
-        end
-      elseif node.properties["node.name"] == "echo_cancel_fallback_source" or node.properties["node.name"] == "echo_cancel_fallback_sink" then
-        if isBluetoothSinkWithoutLoopback (node_om, spk_name) then
-          should_enable = false
-        elseif mic_name ~= BUILTIN_SOURCE_LOOPACK_NAME or spk_name ~= BUILTIN_SINK_LOOPACK_NAME then
-          should_enable = enabled_filters.aec
-        end
-      elseif node.properties["node.name"] == "ns_source" then
+      if node.properties["node.name"] == "ns_source" then
         if mic_name == BUILTIN_SOURCE_LOOPACK_NAME and spk_name == BUILTIN_SINK_LOOPACK_NAME then
           should_enable = enabled_filters.ns
         end
@@ -187,48 +326,6 @@ function getLoopbackTargetNameForSink(node_om, sink_name)
   return stream.properties["target.object"]
 end
 
--- if using either external mic or external speakers, update the targeting metadata
--- for the fallback aec
-function updateFallbackAecTargets(event)
-  local event_source = event:get_source()
-  local metadata_om = event_source:call("get-object-manager", "metadata")
-  local default_source_name = mic_tracker_state.default_source_name
-  local default_sink_name = mic_tracker_state.default_sink_name
-
-  if default_source_name ~= BUILTIN_SOURCE_LOOPACK_NAME or default_sink_name ~= BUILTIN_SINK_LOOPACK_NAME then
-    local node_om = event_source:call("get-object-manager", "node")
-    local filters = metadata_om:lookup{ Constraint { "metadata.name", "=", "filters" } }
-
-    local fallback_aec_source = node_om:lookup{ Constraint{ "node.name", "=", "echo_cancel_fallback_source" } }
-    if fallback_aec_source ~= nil then
-      if default_source_name == BUILTIN_SOURCE_LOOPACK_NAME then
-        filters:set(fallback_aec_source.properties["object.id"], "filter.smart.target", "Spa:String:JSON")
-        -- log:warning("RESET FALLBACK AEC SOURCE TARGET")
-      else
-        -- target the device behind the loopback, so that the filter is linked
-        -- between the device and the loopback stream, hidden from applications
-        local target_name = getLoopbackTargetNameForSource(node_om, default_source_name)
-        filters:set(fallback_aec_source.properties["object.id"], "filter.smart.target", "Spa:String:JSON", "{ node.name = \"" .. target_name .. "\" }")
-        -- log:warning("SET FALLBACK AEC SOURCE TARGET: " .. target_name)
-      end
-    end
-
-    local fallback_aec_sink = node_om:lookup{ Constraint{ "node.name", "=", "echo_cancel_fallback_sink" } }
-    if fallback_aec_sink ~= nil then
-      if default_sink_name == BUILTIN_SINK_LOOPACK_NAME then
-        filters:set(fallback_aec_sink.properties["object.id"], "filter.smart.target", "Spa:String:JSON")
-        -- log:warning("RESET FALLBACK AEC SINK TARGET")
-      else
-        -- target the device behind the loopback, so that the filter is linked
-        -- between the device and the loopback stream, hidden from applications
-        local target_name = getLoopbackTargetNameForSink(node_om, default_sink_name)
-        filters:set(fallback_aec_sink.properties["object.id"], "filter.smart.target", "Spa:String:JSON", "{ node.name = \"" .. target_name .. "\" }")
-        -- log:warning("SET FALLBACK AEC SINK TARGET: " .. default_sink_name)
-      end
-    end
-  end
-end
-
 function selectMicSmartFilters(event)
   -- get the default source/sink pair
   local event_source = event:get_source()
@@ -253,8 +350,6 @@ function selectMicSmartFilters(event)
   -- update state
   mic_tracker_state.default_source_name = default_source_name
   mic_tracker_state.default_sink_name = default_sink_name
-
-  updateFallbackAecTargets(event)
 
   -- if any recording streams are active, update which filters are enabled
   if mic_tracker_state.stream_count > 0 then
@@ -308,10 +403,11 @@ SimpleEventHook {
   end
 }:register()
 
--- The defaults can change before the loopback stream is added, and the targets
--- are resolved through that stream
+-- The defaults can change before the loopback stream is added, and the devices
+-- are resolved through that stream. The devices can also be recreated without
+-- the defaults changing, e.g. on BT profile changes.
 SimpleEventHook {
-  name = "mic-filters/loopback-stream-added",
+  name = "mic-filters/device-added",
   interests = {
     EventInterest {
       Constraint { "event.type", "=", "node-added" },
@@ -323,30 +419,13 @@ SimpleEventHook {
       Constraint { "media.class", "#", "Stream/*" },
       Constraint { "bluez5.loopback", "=", "true", type = "pw" },
     },
-  },
-  execute = function(event)
-    if mic_tracker_state.default_source_name ~= "" then
-      updateFallbackAecTargets(event)
-    end
-  end
-}:register()
-
--- The fallback AEC targets can disappear, e.g. on BT profile changes. Wait for
--- them, as falling back to the default node can link the filter in a loop.
-SimpleEventHook {
-  name = "mic-filters/fallback-aec-dont-fallback",
-  before = "node/create-item",
-  interests = {
     EventInterest {
       Constraint { "event.type", "=", "node-added" },
-      Constraint { "node.name", "c", "echo_cancel_fallback_capture", "echo_cancel_fallback_playback" },
+      Constraint { "shmem.require", "+", type = "pw" },
     },
   },
   execute = function(event)
-    local extra_si_properties = event:get_data ("extra-si-properties") or {}
-    extra_si_properties ["node.dont-fallback"] = true
-    extra_si_properties ["node.linger"] = true
-    event:set_data ("extra-si-properties", extra_si_properties)
+    updateDeviceGraphs (event)
   end
 }:register()
 
