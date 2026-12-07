@@ -109,9 +109,7 @@ function updateMicSmartFilters(event)
           should_enable = enabled_filters.aec
         end
       elseif node.properties["node.name"] == "ns_source" then
-        if mic_name == BUILTIN_SOURCE_LOOPACK_NAME and spk_name == BUILTIN_SINK_LOOPACK_NAME then
-          should_enable = enabled_filters.ns
-        end
+        should_enable = enabled_filters.ns
       elseif node.properties["node.name"] == "speaker-ref-sink" then
         if mic_name == BUILTIN_SOURCE_LOOPACK_NAME and spk_name == BUILTIN_SINK_LOOPACK_NAME then
           should_enable = enabled_filters.aec
