@@ -99,10 +99,13 @@ fi
 STEAMVR_DIR=$(realpath `steamvr path`)
 echo "[audiosetup] SteamVR path: $STEAMVR_DIR"
 mkdir -pv /run/ladspa
+mkdir -pv /run/spa-0.2/aec
 rm -fv /run/ladspa/*.so
-ln -sfv $STEAMVR_DIR/bin/linuxarm64/audiofilter.so /run/ladspa/audiofilter.so
+rm -fv /run/spa-0.2/aec/*.so
 ln -sfv $STEAMVR_DIR/bin/linuxarm64/libphonon.so /run/ladspa/libphonon.so
 ln -sfv $STEAMVR_DIR/bin/linuxarm64/vraudiocompositor.so /run/ladspa/vraudiocompositor.so
+ln -sfv $STEAMVR_DIR/bin/linuxarm64/audiofilter.so /run/ladspa/audiofilter.so
+ln -sfv $STEAMVR_DIR/bin/linuxarm64/audiofilter.so /run/spa-0.2/aec/audiofilter.so
 
 echo "[audiosetup] loading dsm param file $dsm_bin"
 
